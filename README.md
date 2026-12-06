@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Shadow Removal in High-Resolution Scans (GPU / OpenCL)
 
 Projekt realizowany w ramach przedmiotu **Akceleracja algorytmów wizyjnych w GPU i OpenCL** (AGH).
