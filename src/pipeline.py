@@ -50,11 +50,7 @@ PRESETS = {
         "ALPHA_DILATE_K": 16,
         "ALPHA_BLUR_K": 21,
         "MIN_SHADOW_AREA_RATIO": 0.0004,
-        "DARK_SHADOW_V_RATIO": 0.0,
-        "DARK_SHADOW_GRAD_RATIO": 0.0,
-        "DARK_SHADOW_NEARBY_PX": 0,
         "OBJECT_PROTECT_K": 11,
-        "DARK_SHADOW_FEATHER_K": 15,
     },
     "sredni": {
         "MS_SP": 15,
@@ -84,11 +80,7 @@ PRESETS = {
         "ALPHA_DILATE_K": 16,
         "ALPHA_BLUR_K": 21,
         "MIN_SHADOW_AREA_RATIO": 0.0001,
-        "DARK_SHADOW_V_RATIO": 0.45,
-        "DARK_SHADOW_GRAD_RATIO": 0.08,
-        "DARK_SHADOW_NEARBY_PX": 20,
         "OBJECT_PROTECT_K": 15,
-        "DARK_SHADOW_FEATHER_K": 21,
     },
     "agresywny": {
         "MS_SP": 15,
@@ -118,11 +110,7 @@ PRESETS = {
         "ALPHA_DILATE_K": 20,
         "ALPHA_BLUR_K": 25,
         "MIN_SHADOW_AREA_RATIO": 0.00003,
-        "DARK_SHADOW_V_RATIO": 0.50,
-        "DARK_SHADOW_GRAD_RATIO": 0.18,
-        "DARK_SHADOW_NEARBY_PX": 25,
         "OBJECT_PROTECT_K": 5,
-        "DARK_SHADOW_FEATHER_K": 15,
     },
 }
 
@@ -147,26 +135,32 @@ def get_params(preset_name="bezpieczny", overrides=None):
 def resolve_kernel_path(kernel_filename="meanShift.cl"):
     """!
     @brief Wyznacza bezwzgledna sciezke do pliku kernela OpenCL.
-    @details Obsluguje zarowno uruchomienie ze zrodel Pythona, jak i aplikacje spakowana
-    przez PyInstaller (atrybut sys._MEIPASS).
+    @details Obsluguje bezposrednie sciezki wzgledne i bezwzgledne, strukture repozytorium
+    (katalog kernels/ obok src/) oraz aplikacje spakowana przez PyInstaller (sys._MEIPASS).
 
-    @param kernel_filename Nazwa pliku kernela lub pelna sciezka do pliku .cl.
+    @param kernel_filename Nazwa pliku kernela lub sciezka do pliku .cl.
     @return Bezwzgledna sciezka do istniejacego pliku kernela.
-    @throws FileNotFoundError Jesli pliku nie uda sie odnalezc w katalogu modulu ani biezacym.
+    @throws FileNotFoundError Jesli pliku nie uda sie odnalezc w zadnej ze standardowych lokalizacji.
     """
-    if os.path.isabs(kernel_filename) and os.path.isfile(kernel_filename):
-        return kernel_filename
+    if os.path.isfile(kernel_filename):
+        return os.path.abspath(kernel_filename)
+
+    module_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.dirname(module_dir)
 
     search_dirs = []
     if hasattr(sys, "_MEIPASS"):
+        search_dirs.append(os.path.join(sys._MEIPASS, "kernels"))
         search_dirs.append(sys._MEIPASS)
-    search_dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    search_dirs.append(os.path.join(project_root, "kernels"))
+    search_dirs.append(module_dir)
+    search_dirs.append(os.path.join(os.getcwd(), "kernels"))
     search_dirs.append(os.getcwd())
 
     for base_dir in search_dirs:
         candidate = os.path.join(base_dir, kernel_filename)
         if os.path.isfile(candidate):
-            return candidate
+            return os.path.abspath(candidate)
 
     raise FileNotFoundError(f"Nie znaleziono pliku kernela OpenCL: {kernel_filename}")
 
@@ -542,33 +536,28 @@ def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
     return data, stage_img, timings
 
 
-def step_shadow_mask(V_ms, C_ms, grad_mag, maska_obiektow, thresholds, params, timings=None):
+def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=None):
     """!
     @brief Etap 5: Segmentacja cienia przez podwojne progowanie z histereza i budowa mapy alpha.
-    @details Wyznacza ziarna cienia (strong_mask) oraz maske dopuszczalna (weak_mask), rozlewa je
-    iteracyjnie, opcjonalnie odzyskuje gladki bardzo ciemny cien w poblizu maski glownej, usuwa
-    drobne artefakty ponizej progu powierzchni i wyznacza miekka mape alpha z buforem object_protect.
+    @details Wyznacza ziarna pewnego cienia (strong_mask) oraz maske dopuszczalna (weak_mask),
+    rozlewa ziarna iteracyjnie, usuwa drobne plamy ponizej progu powierzchni i buduje miekka
+    mape wag alpha z pasem ochronnym wokol obiektow (object_protect).
 
     @param V_ms Kanal jasnosci V po Mean Shifcie (H, W) uint8.
     @param C_ms Kanal nasycenia S po Mean Shifcie (H, W) uint8.
-    @param grad_mag Modul gradientu Sobela na V_ms (H, W) float32.
     @param maska_obiektow Maska obiektow (H, W) bool ze step_object_mask().
     @param thresholds Slownik progow i statystyk tla ze step_histogram_thresholds().
     @param params Slownik parametrow potoku.
     @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
     @return Krotka (data, stage_img, timings):
             - data: slownik z kluczami "shadow_mask", "alpha", "strong_mask", "weak_mask",
-                    "dark_shadow_mask", "object_protect",
+                    "object_protect",
             - stage_img: wizualizacja mapy alpha w palecie COLORMAP_MAGMA (BGR uint8),
             - timings: slownik logow czasowych z wpisem "maska_cienia+morfologia".
     """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
-    v_bg = thresholds["v_bg"]
-    g_bg = thresholds["g_bg"]
-    sigma_g = thresholds["sigma_g"]
-
     strong_mask = (
         (~maska_obiektow)
         & (V_ms < thresholds["v_strong_high"])
@@ -586,38 +575,18 @@ def step_shadow_mask(V_ms, C_ms, grad_mag, maska_obiektow, thresholds, params, t
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     strong_mask = cv2.morphologyEx(strong_mask, cv2.MORPH_OPEN, k3)
 
-    cur = strong_mask.copy()
+    shadow_mask = strong_mask.copy()
     for _ in range(thresholds["HYST_ITERS"]):
-        nxt = cv2.dilate(cur, k3) & weak_mask
-        if np.array_equal(nxt, cur):
+        nxt = cv2.dilate(shadow_mask, k3) & weak_mask
+        if np.array_equal(nxt, shadow_mask):
             break
-        cur = nxt
+        shadow_mask = nxt
 
-    shadow_mask = cur
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     shadow_mask = cv2.morphologyEx(shadow_mask, cv2.MORPH_CLOSE, k_close)
     shadow_mask[maska_obiektow] = 0
 
     min_shadow_area = max(1000, int(V_ms.size * float(params["MIN_SHADOW_AREA_RATIO"])))
-    dark_grad_max = max(g_bg + 2.0 * sigma_g, float(params["DARK_SHADOW_GRAD_RATIO"]) * v_bg)
-    dark_candidate = (
-        maska_obiektow
-        & (V_ms < float(params["DARK_SHADOW_V_RATIO"]) * v_bg)
-        & (grad_mag < dark_grad_max)
-    ).astype(np.uint8)
-
-    num_dark, dark_labels, dark_stats, _ = cv2.connectedComponentsWithStats(dark_candidate, connectivity=8)
-    dark_shadow_mask = np.zeros_like(shadow_mask)
-    if num_dark > 1 and float(params["DARK_SHADOW_NEARBY_PX"]) > 0.0:
-        distance_to_shadow = cv2.distanceTransform((shadow_mask == 0).astype(np.uint8), cv2.DIST_L2, 3)
-        for label in range(1, num_dark):
-            if dark_stats[label, cv2.CC_STAT_AREA] < min_shadow_area:
-                continue
-            ys, xs = np.where(dark_labels == label)
-            if float(np.min(distance_to_shadow[ys, xs])) <= float(params["DARK_SHADOW_NEARBY_PX"]):
-                dark_shadow_mask[ys, xs] = 1
-
-    shadow_mask = np.maximum(shadow_mask, dark_shadow_mask)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(shadow_mask, connectivity=8)
     filtered_shadow = np.zeros_like(shadow_mask)
     for label in range(1, num_labels):
@@ -631,18 +600,9 @@ def step_shadow_mask(V_ms, C_ms, grad_mag, maska_obiektow, thresholds, params, t
     shadow_ext = cv2.dilate(shadow_mask, k_ext)
     alpha = cv2.GaussianBlur(shadow_ext.astype(np.float32), (blur_k, blur_k), 0)
 
-    feather_k = max(1, int(params["DARK_SHADOW_FEATHER_K"]) | 1)
-    dark_zone = cv2.dilate(
-        dark_shadow_mask,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_k, feather_k)),
-    ) > 0
-
     protect_k = max(1, int(params["OBJECT_PROTECT_K"]) | 1)
-    object_protect = cv2.dilate(
-        maska_obiektow.astype(np.uint8),
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (protect_k, protect_k)),
-    ) > 0
-    object_protect &= ~dark_zone & (shadow_mask == 0)
+    k_prot = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (protect_k, protect_k))
+    object_protect = (cv2.dilate(maska_obiektow.astype(np.uint8), k_prot) > 0) & (shadow_mask == 0)
 
     alpha[object_protect] = 0.0
     alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
@@ -657,7 +617,6 @@ def step_shadow_mask(V_ms, C_ms, grad_mag, maska_obiektow, thresholds, params, t
         "alpha": alpha,
         "strong_mask": strong_mask,
         "weak_mask": weak_mask,
-        "dark_shadow_mask": dark_shadow_mask,
         "object_protect": object_protect,
     }
     return data, stage_img, timings
@@ -801,7 +760,6 @@ def run_pipeline(img_bgr, params=None, cl_state=None, use_opencl=True, kernel_pa
     shadow_data, img_stage5, timings = step_shadow_mask(
         feat_data["V_ms"],
         feat_data["C_ms"],
-        feat_data["grad_mag"],
         obj_data["maska_obiektow"],
         thresh_data,
         active_params,
