@@ -1,0 +1,7 @@
+numpy>=1.26,<3.0
+opencv-python>=4.9
+pyopencl>=2024.1
+matplotlib>=3.8
+ipympl>=0.9
+ipykernel>=6.29
+jupyterlab>=4.0
