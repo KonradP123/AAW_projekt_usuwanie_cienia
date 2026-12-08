@@ -363,30 +363,28 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params):
 # Etap 4: Wykrycie chronionych obiektow (liscie, ciemny druk, ostre krawedzie)
 def step_object_mask(V_ms, C_ms, grad_mag, thresholds):
     maska_liscie = C_ms > thresholds["C_OBJ_THRESH"]
-    maska_ciemne = V_ms < thresholds["V_DARK_OBJ"]
     maska_ostre = (
         (grad_mag > thresholds["GRAD_OBJ_THRESH"])
         & (V_ms < thresholds["v_strong_high"])
         & (C_ms > thresholds["C_STRONG_MAX"])
     )
 
-    maska_raw = maska_liscie | maska_ciemne | maska_ostre
+    maska_raw = maska_liscie | maska_ostre
     k_obj = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     maska_obiektow = cv2.morphologyEx(maska_raw.astype(np.uint8), cv2.MORPH_CLOSE, k_obj) > 0
 
     stage_img = np.zeros((V_ms.shape[0], V_ms.shape[1], 3), dtype=np.uint8)
     stage_img[maska_obiektow] = (220, 220, 220)
     stage_img[maska_liscie] = (60, 200, 60)
-    stage_img[maska_ciemne] = (230, 140, 40)
     stage_img[maska_ostre] = (50, 50, 230)
 
     data = {
         "maska_obiektow": maska_obiektow,
         "maska_liscie": maska_liscie,
-        "maska_ciemne": maska_ciemne,
         "maska_ostre": maska_ostre,
     }
     return data, stage_img
+
 # Etap 5: Segmentacja cienia przez podwojne progowanie z histereza i budowa miekkiej mapy alpha
 def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params):
     # 1. Ziarna pewnego cienia (strong) oraz obszar dopuszczalnego rozrostu (weak)
@@ -400,7 +398,6 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params):
     weak_mask = (
         (~maska_obiektow)
         & (V_ms < thresholds["v_weak_high"])
-        & (V_ms >= thresholds["V_WEAK_LOW"])
         & (C_ms <= thresholds["C_WEAK_MAX"])
     ).astype(np.uint8)
 
@@ -454,7 +451,6 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params):
         "object_protect": object_protect,
     }
     return data, stage_img
-
 
 # Etap 6: Rozjasnienie cienia do poziomu tla i neutralizacja zafarbu barwnego
 def step_remove_shadow(img_bgr, alpha, thresholds, params):
