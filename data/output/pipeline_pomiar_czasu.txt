@@ -1,0 +1,8 @@
+Backend: OpenCL (NVIDIA GeForce GTX 1070 Ti)
+mean_shift                  : 1.373 s
+kolory                      : 0.150 s
+progi_histogram             : 1.248 s
+maska_obiektow              : 0.488 s
+maska_cienia+morfologia     : 0.933 s
+ratio                       : 2.647 s
+RAZEM                       : 6.840 s

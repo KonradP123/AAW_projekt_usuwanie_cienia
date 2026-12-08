@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import cv2
 import numpy as np
@@ -11,7 +10,12 @@ except ImportError:
     cl = None
     HAS_PYOPENCL = False
 
+# Sciezki domyslne przy uruchamianiu samego pliku pipeline.py
+IMG_PATH = "../data/input/BG_0005.tif"
+KERNEL_PATH = "../kernels/meanShift.cl"
+OUTPUT_DIR = "../data/output"
 
+# Gotowe zestawy parametrow algorytmu
 PRESETS = {
     "bezpieczny": {
         "MS_SP": 12,
@@ -105,7 +109,7 @@ PRESETS = {
     },
 }
 
-
+# Pobiera wybrany zestaw parametrow z opcjonalnym nadpisaniem pojedynczych kluczy
 def get_params(preset_name="bezpieczny", overrides=None):
     if preset_name not in PRESETS:
         raise KeyError(f"Nieznany preset: {preset_name}. Dostepne: {list(PRESETS.keys())}")
@@ -115,43 +119,31 @@ def get_params(preset_name="bezpieczny", overrides=None):
     return params
 
 
-def resolve_kernel_path(kernel_filename="meanShift.cl"):
-    if os.path.isfile(kernel_filename):
-        return os.path.abspath(kernel_filename)
-
-    module_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(module_dir)
-
-    search_dirs = []
-    if hasattr(sys, "_MEIPASS"):
-        search_dirs.append(os.path.join(sys._MEIPASS, "kernels"))
-        search_dirs.append(sys._MEIPASS)
-    search_dirs.append(os.path.join(project_root, "kernels"))
-    search_dirs.append(module_dir)
-    search_dirs.append(os.path.join(os.getcwd(), "kernels"))
-    search_dirs.append(os.getcwd())
-
-    for base_dir in search_dirs:
-        candidate = os.path.join(base_dir, kernel_filename)
-        if os.path.isfile(candidate):
-            return os.path.abspath(candidate)
-
-    raise FileNotFoundError(f"Nie znaleziono pliku kernela OpenCL: {kernel_filename}")
-
-
-def load_image(img_path):
+# Wczytuje obraz w formacie BGR
+def load_image(img_path=IMG_PATH):
+    if not os.path.isfile(img_path):
+        alt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), img_path)
+        if os.path.isfile(alt_path):
+            img_path = alt_path
     img_bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
     if img_bgr is None:
         raise FileNotFoundError(f"Nie udalo sie wczytac pliku: {img_path}")
     return img_bgr
 
 
-def init_opencl_meanshift(kernel_path="meanShift.cl", prefer_gpu=True):
+# Inicjalizuje kontekst OpenCL i kompiluje kernel
+def init_opencl_meanshift(kernel_path=KERNEL_PATH, prefer_gpu=True):
     if not HAS_PYOPENCL:
         raise RuntimeError("Biblioteka pyopencl nie jest zainstalowana.")
 
-    resolved_path = resolve_kernel_path(kernel_path)
-    with open(resolved_path, "r", encoding="utf-8") as f:
+    if not os.path.isfile(kernel_path):
+        alt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), kernel_path)
+        if os.path.isfile(alt_path):
+            kernel_path = alt_path
+    if not os.path.isfile(kernel_path):
+        raise FileNotFoundError(f"Nie znaleziono pliku kernela OpenCL: {kernel_path}")
+
+    with open(kernel_path, "r", encoding="utf-8") as f:
         kernel_src = f.read()
 
     platforms = cl.get_platforms()
@@ -188,54 +180,17 @@ def init_opencl_meanshift(kernel_path="meanShift.cl", prefer_gpu=True):
         "kernel": kernel,
         "device": device,
         "device_name": device.name.strip(),
-        "kernel_path": resolved_path,
+        "kernel_path": os.path.abspath(kernel_path),
     }
 
-
-def _run_meanshift_opencl_buffer(img_bgr, sp, sr, max_iter, eps, cl_state):
-    ctx = cl_state["ctx"]
-    queue = cl_state["queue"]
-    kernel = cl_state["kernel"]
-
-    img_bgra = np.ascontiguousarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2BGRA))
-    rows, cols = img_bgra.shape[:2]
-
-    mf = cl.mem_flags
-    in_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=img_bgra)
-    out_buf = cl.Buffer(ctx, mf.WRITE_ONLY, img_bgra.nbytes)
-
-    kernel(
-        queue,
-        (cols, rows),
-        None,
-        out_buf,
-        in_buf,
-        np.int32(cols),
-        np.int32(rows),
-        np.int32(sp),
-        np.int32(sr),
-        np.int32(max_iter),
-        np.float32(eps),
-    )
-
-    out_bgra = np.empty_like(img_bgra)
-    cl.enqueue_copy(queue, out_bgra, out_buf).wait()
-    in_buf.release()
-    out_buf.release()
-
-    return np.ascontiguousarray(out_bgra[:, :, :3])
-
-
-def step_mean_shift(img_bgr, params, cl_state=None, use_opencl=True, kernel_path="meanShift.cl", timings=None):
-    timings = {} if timings is None else dict(timings)
+# Etap 1: Filtracja Mean Shift wygladzajaca tlo (OpenCL z automatycznym fallbackiem na CPU)
+def step_mean_shift(img_bgr, params, cl_state=None, use_opencl=True, kernel_path=KERNEL_PATH):
     active_cl = cl_state
     backend = "CPU (OpenCV pyrMeanShiftFiltering)"
 
     if use_opencl and active_cl is None:
         try:
-            t_init = time.perf_counter()
             active_cl = init_opencl_meanshift(kernel_path=kernel_path)
-            timings["opencl_init"] = time.perf_counter() - t_init
         except Exception as exc:
             active_cl = None
             backend = f"CPU fallback ({exc})"
@@ -245,31 +200,52 @@ def step_mean_shift(img_bgr, params, cl_state=None, use_opencl=True, kernel_path
     max_iter = int(params.get("MS_MAX_ITER", 5))
     eps = float(params.get("MS_EPS", 1.0))
 
-    t0 = time.perf_counter()
     if use_opencl and active_cl is not None:
         try:
-            img_ms = _run_meanshift_opencl_buffer(img_bgr, sp, sr, max_iter, eps, active_cl)
+            img_bgra = np.ascontiguousarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2BGRA))
+            rows, cols = img_bgra.shape[:2]
+
+            mf = cl.mem_flags
+            in_buf = cl.Buffer(active_cl["ctx"], mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=img_bgra)
+            out_buf = cl.Buffer(active_cl["ctx"], mf.WRITE_ONLY, img_bgra.nbytes)
+
+            active_cl["kernel"](
+                active_cl["queue"],
+                (cols, rows),
+                None,
+                out_buf,
+                in_buf,
+                np.int32(cols),
+                np.int32(rows),
+                np.int32(sp),
+                np.int32(sr),
+                np.int32(max_iter),
+                np.float32(eps),
+            )
+
+            out_bgra = np.empty_like(img_bgra)
+            cl.enqueue_copy(active_cl["queue"], out_bgra, out_buf).wait()
+            in_buf.release()
+            out_buf.release()
+
+            img_ms = np.ascontiguousarray(out_bgra[:, :, :3])
             backend = f"OpenCL ({active_cl['device_name']})"
         except Exception as exc:
             img_ms = cv2.pyrMeanShiftFiltering(img_bgr, sp=sp, sr=sr)
             backend = f"CPU fallback ({exc})"
     else:
         img_ms = cv2.pyrMeanShiftFiltering(img_bgr, sp=sp, sr=sr)
-    timings["mean_shift"] = time.perf_counter() - t0
 
-    stage_img = img_ms.copy()
     data = {
         "img_ms": img_ms,
         "backend": backend,
         "cl_state": active_cl,
     }
-    return data, stage_img, timings
+    return data, img_ms.copy()
 
 
-def step_extract_features(img_ms, timings=None):
-    timings = {} if timings is None else dict(timings)
-
-    t0 = time.perf_counter()
+# Etap 2: Wydzielenie kanalow nasycenia i jasnosci (HSV) oraz obliczenie gradientu Sobela
+def step_extract_features(img_ms):
     hsv_ms = cv2.cvtColor(img_ms, cv2.COLOR_BGR2HSV)
     C_ms = hsv_ms[:, :, 1]
     V_ms = hsv_ms[:, :, 2]
@@ -277,7 +253,6 @@ def step_extract_features(img_ms, timings=None):
     gx = cv2.Sobel(V_ms, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(V_ms, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
-    timings["kolory"] = time.perf_counter() - t0
 
     grad_norm = cv2.normalize(grad_mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     stage_img = cv2.applyColorMap(grad_norm, cv2.COLORMAP_INFERNO)
@@ -288,13 +263,11 @@ def step_extract_features(img_ms, timings=None):
         "V_ms": V_ms,
         "grad_mag": grad_mag,
     }
-    return data, stage_img, timings
+    return data, stage_img
 
-
-def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=None):
-    timings = {} if timings is None else dict(timings)
-
-    t0 = time.perf_counter()
+# Etap 3: Analiza histogramu jasnosci, estymacja parametrow czystego tla i wyliczenie progow
+def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params):
+    # 1. Dominanta jasnosci papieru i rozrzut z prawego ogona histogramu
     otsu_v, _ = cv2.threshold(V_ms, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     otsu_v = int(otsu_v)
 
@@ -308,6 +281,7 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=Non
         else 3.0
     )
 
+    # 2. Pomiar statystyk nasycenia, gradientu i barwy na probce czystego tla
     clean_bg = (V_ms >= v_bg - sigma_v) & (V_ms <= v_bg + float(params["BG_RIGHT_SIGMA_MULT"]) * sigma_v)
 
     if np.any(clean_bg):
@@ -328,6 +302,7 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=Non
         sigma_g = 5.0
         bg_bgr = np.array([v_bg, v_bg, v_bg], dtype=np.float32)
 
+    # 3. Wyznaczenie progow adaptacyjnych dla cienia, obiektow i liczby iteracji histerezy
     v_strong_high = v_bg - float(params["SIGMA_STRONG"]) * sigma_v
     v_weak_high = v_bg - float(params["SIGMA_WEAK"]) * sigma_v
     V_DARK_OBJ = int(float(params["V_DARK_OBJ_RATIO"]) * v_bg)
@@ -354,7 +329,6 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=Non
             int(params["HYST_ITERS_MAX"]),
         )
     )
-    timings["progi_histogram"] = time.perf_counter() - t0
 
     stage_img = (img_bgr.astype(np.float32) * 0.45).astype(np.uint8)
     green_tint = np.array([80, 220, 80], dtype=np.float32)
@@ -383,13 +357,11 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=Non
         "GRAD_OBJ_THRESH": GRAD_OBJ_THRESH,
         "HYST_ITERS": HYST_ITERS,
     }
-    return data, stage_img, timings
+    return data, stage_img
 
 
-def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
-    timings = {} if timings is None else dict(timings)
-
-    t0 = time.perf_counter()
+# Etap 4: Wykrycie chronionych obiektow (liscie, ciemny druk, ostre krawedzie)
+def step_object_mask(V_ms, C_ms, grad_mag, thresholds):
     maska_liscie = C_ms > thresholds["C_OBJ_THRESH"]
     maska_ciemne = V_ms < thresholds["V_DARK_OBJ"]
     maska_ostre = (
@@ -401,7 +373,6 @@ def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
     maska_raw = maska_liscie | maska_ciemne | maska_ostre
     k_obj = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     maska_obiektow = cv2.morphologyEx(maska_raw.astype(np.uint8), cv2.MORPH_CLOSE, k_obj) > 0
-    timings["maska_obiektow"] = time.perf_counter() - t0
 
     stage_img = np.zeros((V_ms.shape[0], V_ms.shape[1], 3), dtype=np.uint8)
     stage_img[maska_obiektow] = (220, 220, 220)
@@ -415,13 +386,10 @@ def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
         "maska_ciemne": maska_ciemne,
         "maska_ostre": maska_ostre,
     }
-    return data, stage_img, timings
-
-
-def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=None):
-    timings = {} if timings is None else dict(timings)
-
-    t0 = time.perf_counter()
+    return data, stage_img
+# Etap 5: Segmentacja cienia przez podwojne progowanie z histereza i budowa miekkiej mapy alpha
+def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params):
+    # 1. Ziarna pewnego cienia (strong) oraz obszar dopuszczalnego rozrostu (weak)
     strong_mask = (
         (~maska_obiektow)
         & (V_ms < thresholds["v_strong_high"])
@@ -439,6 +407,7 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     strong_mask = cv2.morphologyEx(strong_mask, cv2.MORPH_OPEN, k3)
 
+    # 2. Iteracyjne rozlewanie ziaren wewnatrz maski weak i domkniecie dziur
     shadow_mask = strong_mask.copy()
     for _ in range(thresholds["HYST_ITERS"]):
         nxt = cv2.dilate(shadow_mask, k3) & weak_mask
@@ -450,6 +419,7 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
     shadow_mask = cv2.morphologyEx(shadow_mask, cv2.MORPH_CLOSE, k_close)
     shadow_mask[maska_obiektow] = 0
 
+    # 3. Odrzucenie drobnych plamek ponizej progu powierzchni
     min_shadow_area = max(1000, int(V_ms.size * float(params["MIN_SHADOW_AREA_RATIO"])))
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(shadow_mask, connectivity=8)
     filtered_shadow = np.zeros_like(shadow_mask)
@@ -458,6 +428,7 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
             filtered_shadow[labels == label] = 1
     shadow_mask = filtered_shadow
 
+    # 4. Wyznaczenie miekkiej mapy alpha z pasem ochronnym wokol obiektow
     dil_k = max(1, int(params["ALPHA_DILATE_K"]) | 1)
     blur_k = max(1, int(params["ALPHA_BLUR_K"]) | 1)
     k_ext = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
@@ -471,7 +442,6 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
     alpha[object_protect] = 0.0
     alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
     alpha[object_protect] = 0.0
-    timings["maska_cienia+morfologia"] = time.perf_counter() - t0
 
     alpha_u8 = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
     stage_img = cv2.applyColorMap(alpha_u8, cv2.COLORMAP_MAGMA)
@@ -483,14 +453,12 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
         "weak_mask": weak_mask,
         "object_protect": object_protect,
     }
-    return data, stage_img, timings
+    return data, stage_img
 
 
-def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
-
-    timings = {} if timings is None else dict(timings)
-
-    t0 = time.perf_counter()
+# Etap 6: Rozjasnienie cienia do poziomu tla i neutralizacja zafarbu barwnego
+def step_remove_shadow(img_bgr, alpha, thresholds, params):
+    # 1. Obliczenie wspolczynnika wzmocnienia jasnosci z uwzglednieniem mapy alpha
     orig_f = img_bgr.astype(np.float32)
     V_orig = np.max(orig_f, axis=2)
 
@@ -500,6 +468,7 @@ def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
 
     corr_bgr = orig_f * gain_map[:, :, None]
 
+    # 2. Czesciowe przywrocenie neutralnego odcienia papieru w rozjasnionych obszarach
     chroma_strength = float(params["CHROMA_STRENGTH"])
     if chroma_strength > 0.0:
         lum_corr = np.mean(corr_bgr, axis=2, keepdims=True)
@@ -510,7 +479,6 @@ def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
         corr_bgr = corr_bgr * (1.0 - bleed_w) + neutral_bgr * bleed_w
 
     res_bgr = np.clip(corr_bgr, 0, 255).astype(np.uint8)
-    timings["ratio"] = time.perf_counter() - t0
 
     diff_x10 = np.clip(cv2.absdiff(res_bgr, img_bgr).astype(np.uint16) * 10, 0, 255).astype(np.uint8)
     stage_img = res_bgr
@@ -520,85 +488,96 @@ def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
         "gain_map": gain_map,
         "diff_x10": diff_x10,
     }
-    return data, stage_img, timings
+    return data, stage_img
 
-
-def format_diagnostics(timings, thresholds, backend=""):
-    lines = []
-    if backend:
-        lines.append(f"Backend Mean Shift          : {backend}")
-    for key, val in timings.items():
-        lines.append(f"{key:<27} : {val:.3f} s")
-
-    lines.append("")
-    lines.append(
-        f"Dominanta V tla: {thresholds['v_bg']}, sigma (prawy ogon): {thresholds['sigma_v']:.2f}"
-    )
-    lines.append(
-        f"Seed (pojedynczy cien): V < {thresholds['v_strong_high']:.1f}, "
-        f"V >= {thresholds['V_STRONG_LOW']}, C <= {thresholds['C_STRONG_MAX']:.1f}"
-    )
-    lines.append(
-        f"Weak (podwojny cien)  : V < {thresholds['v_weak_high']:.1f}, "
-        f"V >= {thresholds['V_WEAK_LOW']}, C <= {thresholds['C_WEAK_MAX']:.1f}"
-    )
-    return "\n".join(lines)
-
-
-def run_pipeline(img_bgr, params=None, cl_state=None, use_opencl=True, kernel_path="meanShift.cl"):
+# Uruchamia po kolei wszystkie 6 etapow, mierzy czasy i zapisuje wynik oraz logi w OUTPUT_DIR
+def run_pipeline(
+    img_bgr,
+    params=None,
+    cl_state=None,
+    use_opencl=True,
+    kernel_path=KERNEL_PATH,
+    output_dir=OUTPUT_DIR,
+    output_name="wynik_bez_cienia.png",
+):
     active_params = get_params("bezpieczny") if params is None else params
     timings = {}
     t_total_start = time.perf_counter()
 
-    ms_data, img_stage1, timings = step_mean_shift(
+    # 1. Filtracja Mean Shift
+    t0 = time.perf_counter()
+    ms_data, img_stage1 = step_mean_shift(
         img_bgr,
         active_params,
         cl_state=cl_state,
         use_opencl=use_opencl,
         kernel_path=kernel_path,
-        timings=timings,
     )
+    timings["mean_shift"] = time.perf_counter() - t0
 
-    feat_data, img_stage2, timings = step_extract_features(
-        ms_data["img_ms"],
-        timings=timings,
-    )
+    # 2. Ekstrakcja cech (HSV i gradient)
+    t0 = time.perf_counter()
+    feat_data, img_stage2 = step_extract_features(ms_data["img_ms"])
+    timings["kolory"] = time.perf_counter() - t0
 
-    thresh_data, img_stage3, timings = step_histogram_thresholds(
+    # 3. Analiza histogramu i wyznaczenie progow
+    t0 = time.perf_counter()
+    thresh_data, img_stage3 = step_histogram_thresholds(
         img_bgr,
         feat_data["V_ms"],
         feat_data["C_ms"],
         feat_data["grad_mag"],
         active_params,
-        timings=timings,
     )
+    timings["progi_histogram"] = time.perf_counter() - t0
 
-    obj_data, img_stage4, timings = step_object_mask(
+    # 4. Maska obiektow chronionych
+    t0 = time.perf_counter()
+    obj_data, img_stage4 = step_object_mask(
         feat_data["V_ms"],
         feat_data["C_ms"],
         feat_data["grad_mag"],
         thresh_data,
-        timings=timings,
     )
+    timings["maska_obiektow"] = time.perf_counter() - t0
 
-    shadow_data, img_stage5, timings = step_shadow_mask(
+    # 5. Maska cienia z histereza i mapa alpha
+    t0 = time.perf_counter()
+    shadow_data, img_stage5 = step_shadow_mask(
         feat_data["V_ms"],
         feat_data["C_ms"],
         obj_data["maska_obiektow"],
         thresh_data,
         active_params,
-        timings=timings,
     )
+    timings["maska_cienia+morfologia"] = time.perf_counter() - t0
 
-    res_data, img_stage6, timings = step_remove_shadow(
+    # 6. Korekcja jasnosci i barwy cienia
+    t0 = time.perf_counter()
+    res_data, img_stage6 = step_remove_shadow(
         img_bgr,
         shadow_data["alpha"],
         thresh_data,
         active_params,
-        timings=timings,
     )
+    timings["ratio"] = time.perf_counter() - t0
 
     timings["RAZEM"] = time.perf_counter() - t_total_start
+
+    # 7. Zapis obrazu wyjsciowego i logow czasowych bezposrednio do folderu wyjsciowego
+    out_dir = output_dir
+    if not os.path.isabs(out_dir):
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    out_img_path = os.path.join(out_dir, output_name)
+    cv2.imwrite(out_img_path, res_data["res_bgr"])
+
+    out_time_path = os.path.join(out_dir, "pipeline_pomiar_czasu.txt")
+    with open(out_time_path, "w", encoding="utf-8") as f:
+        f.write(f"Backend: {ms_data['backend']}\n")
+        for key, val in timings.items():
+            f.write(f"{key:<27} : {val:.3f} s\n")
 
     stage_images = {
         "1_mean_shift": img_stage1,
@@ -618,13 +597,25 @@ def run_pipeline(img_bgr, params=None, cl_state=None, use_opencl=True, kernel_pa
         "removal": res_data,
     }
 
-    diagnostics = format_diagnostics(timings, thresh_data, backend=ms_data["backend"])
-
     return {
         "result_bgr": res_data["res_bgr"],
         "stage_images": stage_images,
         "stages": stages,
         "timings": timings,
         "backend": ms_data["backend"],
-        "diagnostics": diagnostics,
     }
+
+
+if __name__ == "__main__":
+    print("Uruchamianie pipeline.py z domyslnymi sciezkami i parametrami...")
+    img_input = load_image(IMG_PATH)
+    stem = os.path.splitext(os.path.basename(IMG_PATH))[0]
+    output = run_pipeline(
+        img_input,
+        kernel_path=KERNEL_PATH,
+        output_dir=OUTPUT_DIR,
+        output_name=f"{stem}_bez_cienia.png",
+    )
+    print(f"Backend: {output['backend']}")
+    for k, v in output["timings"].items():
+        print(f"{k:<27} : {v:.3f} s")
