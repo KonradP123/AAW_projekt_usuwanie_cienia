@@ -1,10 +1,3 @@
-## @file pipeline.py
-#  @brief Potok przetwarzania do usuwania cieni ze skanow na jednolitym tle z akceleracja OpenCL.
-#  @details Modul udostepnia gotowe zestawy parametrow, inicjalizacje kernela Mean Shift w OpenCL
-#  z automatycznym fallbackiem na CPU oraz 6 niezaleznych funkcji odpowiadajacych kolejnym etapom
-#  algorytmu. Kazdy etap zwraca dane potrzebne w dalszych krokach, obraz podgladowy BGR po przejsciu
-#  danego etapu oraz zaktualizowany slownik logow czasowych.
-
 import os
 import sys
 import time
@@ -19,8 +12,6 @@ except ImportError:
     HAS_PYOPENCL = False
 
 
-## @var PRESETS
-#  @brief Slownik predefiniowanych zestawow parametrow (bezpieczny, sredni, agresywny).
 PRESETS = {
     "bezpieczny": {
         "MS_SP": 12,
@@ -116,14 +107,6 @@ PRESETS = {
 
 
 def get_params(preset_name="bezpieczny", overrides=None):
-    """!
-    @brief Zwraca slownik parametrow na bazie wybranego presetu z opcjonalnym nadpisaniem wartosci.
-
-    @param preset_name Nazwa zestawu parametrow ("bezpieczny", "sredni" lub "agresywny").
-    @param overrides Opcjonalny slownik pojedynczych parametrow do nadpisania.
-    @return Slownik z pelnym zestawem parametrow potoku.
-    @throws KeyError Jesli podana nazwa presetu nie istnieje w PRESETS.
-    """
     if preset_name not in PRESETS:
         raise KeyError(f"Nieznany preset: {preset_name}. Dostepne: {list(PRESETS.keys())}")
     params = PRESETS[preset_name].copy()
@@ -133,15 +116,6 @@ def get_params(preset_name="bezpieczny", overrides=None):
 
 
 def resolve_kernel_path(kernel_filename="meanShift.cl"):
-    """!
-    @brief Wyznacza bezwzgledna sciezke do pliku kernela OpenCL.
-    @details Obsluguje bezposrednie sciezki wzgledne i bezwzgledne, strukture repozytorium
-    (katalog kernels/ obok src/) oraz aplikacje spakowana przez PyInstaller (sys._MEIPASS).
-
-    @param kernel_filename Nazwa pliku kernela lub sciezka do pliku .cl.
-    @return Bezwzgledna sciezka do istniejacego pliku kernela.
-    @throws FileNotFoundError Jesli pliku nie uda sie odnalezc w zadnej ze standardowych lokalizacji.
-    """
     if os.path.isfile(kernel_filename):
         return os.path.abspath(kernel_filename)
 
@@ -166,13 +140,6 @@ def resolve_kernel_path(kernel_filename="meanShift.cl"):
 
 
 def load_image(img_path):
-    """!
-    @brief Wczytuje obraz z dysku w formacie BGR (8-bit, 3 kanaly).
-
-    @param img_path Sciezka do pliku graficznego (np. TIFF, PNG, JPG).
-    @return Tablica NumPy (H, W, 3) typu uint8 w przestrzeni BGR.
-    @throws FileNotFoundError Jesli OpenCV nie moglo wczytac obrazu.
-    """
     img_bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
     if img_bgr is None:
         raise FileNotFoundError(f"Nie udalo sie wczytac pliku: {img_path}")
@@ -180,16 +147,6 @@ def load_image(img_path):
 
 
 def init_opencl_meanshift(kernel_path="meanShift.cl", prefer_gpu=True):
-    """!
-    @brief Inicjalizuje kontekst OpenCL, kolejke polecen oraz kompiluje kernel meanshift_kernel.
-    @details Automatycznie wybiera pierwsze dostepne urzadzenie GPU (lub CPU, gdy brak GPU
-    albo prefer_gpu=False), bez interaktywnego pytania uzytkownika w konsoli.
-
-    @param kernel_path Sciezka lub nazwa pliku .cl zawierajacego meanshift_kernel.
-    @param prefer_gpu Jesli True, preferuje urzadzenia typu GPU przed CPU.
-    @return Slownik stanu OpenCL (klucze: ctx, queue, kernel, device, device_name, kernel_path).
-    @throws RuntimeError Jesli PyOpenCL nie jest zainstalowane lub brak urzadzen OpenCL.
-    """
     if not HAS_PYOPENCL:
         raise RuntimeError("Biblioteka pyopencl nie jest zainstalowana.")
 
@@ -236,19 +193,6 @@ def init_opencl_meanshift(kernel_path="meanShift.cl", prefer_gpu=True):
 
 
 def _run_meanshift_opencl_buffer(img_bgr, sp, sr, max_iter, eps, cl_state):
-    """!
-    @brief Funkcja pomocnicza wykonujaca filtracje Mean Shift na GPU/CPU przez OpenCL.
-    @details Konwertuje obraz BGR do ciaglego BGRA (uchar4), alokuje bufory w pamieci
-    urzadzenia, uruchamia kernel meanshift_kernel i zwraca wyjsciowy obraz BGR.
-
-    @param img_bgr Obraz wejsciowy (H, W, 3) typu uint8 w formacie BGR.
-    @param sp Promien przestrzenny okna (MS_SP).
-    @param sr Promien kolorystyczny okna (MS_SR).
-    @param max_iter Maksymalna liczba iteracji Mean Shift.
-    @param eps Prog zbieznosci zatrzymujacy iteracje.
-    @param cl_state Slownik stanu OpenCL zwrocony przez init_opencl_meanshift().
-    @return Przefiltrowany obraz (H, W, 3) typu uint8 w formacie BGR.
-    """
     ctx = cl_state["ctx"]
     queue = cl_state["queue"]
     kernel = cl_state["kernel"]
@@ -283,22 +227,6 @@ def _run_meanshift_opencl_buffer(img_bgr, sp, sr, max_iter, eps, cl_state):
 
 
 def step_mean_shift(img_bgr, params, cl_state=None, use_opencl=True, kernel_path="meanShift.cl", timings=None):
-    """!
-    @brief Etap 1: Filtracja Mean Shift z zachowaniem krawedzi (OpenCL lub fallback CPU).
-    @details Wygladza fakture papieru i drobny szum przed ekstrakcja cech. Jesli OpenCL
-    jest niedostepne lub zglosi blad, automatycznie przelacza sie na cv2.pyrMeanShiftFiltering.
-
-    @param img_bgr Obraz wejsciowy (H, W, 3) uint8 w formacie BGR.
-    @param params Slownik parametrow (wymagane: MS_SP, MS_SR; opcjonalne: MS_MAX_ITER, MS_EPS).
-    @param cl_state Opcjonalny, wczesniej zainicjalizowany stan OpenCL z init_opencl_meanshift().
-    @param use_opencl Jesli True, probuje wykonac filtracje w OpenCL; jesli False, wymusza CPU.
-    @param kernel_path Sciezka do pliku meanShift.cl (uzywana tylko gdy cl_state is None).
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik z kluczami "img_ms", "backend", "cl_state",
-            - stage_img: obraz BGR po filtracji Mean Shift (H, W, 3) uint8,
-            - timings: slownik logow czasowych z wpisem "mean_shift".
-    """
     timings = {} if timings is None else dict(timings)
     active_cl = cl_state
     backend = "CPU (OpenCV pyrMeanShiftFiltering)"
@@ -339,18 +267,6 @@ def step_mean_shift(img_bgr, params, cl_state=None, use_opencl=True, kernel_path
 
 
 def step_extract_features(img_ms, timings=None):
-    """!
-    @brief Etap 2: Ekstrakcja cech barwnych (HSV) oraz modulu gradientu Sobela.
-    @details Wydziela kanal nasycenia (C_ms) i jasnosci (V_ms) z obrazu po Mean Shifcie
-    oraz oblicza gradient jasnosci wykrywajacy ostre krawedzie obiektow.
-
-    @param img_ms Obraz BGR po filtracji Mean Shift (H, W, 3) uint8.
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik z kluczami "hsv_ms", "C_ms", "V_ms", "grad_mag",
-            - stage_img: kolorowa mapa znormalizowanego gradientu Sobela (BGR uint8),
-            - timings: slownik logow czasowych z wpisem "kolory".
-    """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
@@ -376,23 +292,6 @@ def step_extract_features(img_ms, timings=None):
 
 
 def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=None):
-    """!
-    @brief Etap 3: Analiza histogramu jasnosci, estymacja statystyk tla i wyznaczenie progow adaptacyjnych.
-    @details Wyznacza prog Otsu, dominante jasnosci tla v_bg oraz odchylenie sigma_v z prawego ogona
-    rozkladu (odporne na cien). Na wycinku czystego papieru clean_bg mierzy statystyki nasycenia,
-    gradientu i barwe referencyjna bg_bgr, a nastepnie oblicza wszystkie progi segmentacji.
-
-    @param img_bgr Oryginalny obraz wejsciowy (H, W, 3) uint8 w formacie BGR.
-    @param V_ms Kanal jasnosci V po Mean Shifcie (H, W) uint8.
-    @param C_ms Kanal nasycenia S po Mean Shifcie (H, W) uint8.
-    @param grad_mag Modul gradientu Sobela na V_ms (H, W) float32.
-    @param params Slownik parametrow potoku.
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik ze statystykami tla, maska clean_bg i wszystkimi wyliczonymi progami,
-            - stage_img: obraz BGR z podswietlonym na zielono obszarem czystego tla clean_bg,
-            - timings: slownik logow czasowych z wpisem "progi_histogram".
-    """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
@@ -488,23 +387,6 @@ def step_histogram_thresholds(img_bgr, V_ms, C_ms, grad_mag, params, timings=Non
 
 
 def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
-    """!
-    @brief Etap 4: Budowa binarnej maski obiektow chronionych przed korekcja cienia.
-    @details Laczy trzy skladniki: obiekty barwne (liscie), bardzo ciemne elementy
-    neutralne (druk etykiety, linijka) oraz ostre nasycone krawedzie, a nastepnie
-    domyka drobne dziury morfologicznie (elipsa 5x5).
-
-    @param V_ms Kanal jasnosci V po Mean Shifcie (H, W) uint8.
-    @param C_ms Kanal nasycenia S po Mean Shifcie (H, W) uint8.
-    @param grad_mag Modul gradientu Sobela na V_ms (H, W) float32.
-    @param thresholds Slownik progow zwrocony przez step_histogram_thresholds().
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik z kluczami "maska_obiektow", "maska_liscie", "maska_ciemne", "maska_ostre",
-            - stage_img: kolorowy podglad maski obiektow BGR (zielony: liscie, niebieski: ciemne,
-                         czerwony: ostre krawedzie, bialy: piksele dodane przez domkniecie),
-            - timings: slownik logow czasowych z wpisem "maska_obiektow".
-    """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
@@ -537,24 +419,6 @@ def step_object_mask(V_ms, C_ms, grad_mag, thresholds, timings=None):
 
 
 def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=None):
-    """!
-    @brief Etap 5: Segmentacja cienia przez podwojne progowanie z histereza i budowa mapy alpha.
-    @details Wyznacza ziarna pewnego cienia (strong_mask) oraz maske dopuszczalna (weak_mask),
-    rozlewa ziarna iteracyjnie, usuwa drobne plamy ponizej progu powierzchni i buduje miekka
-    mape wag alpha z pasem ochronnym wokol obiektow (object_protect).
-
-    @param V_ms Kanal jasnosci V po Mean Shifcie (H, W) uint8.
-    @param C_ms Kanal nasycenia S po Mean Shifcie (H, W) uint8.
-    @param maska_obiektow Maska obiektow (H, W) bool ze step_object_mask().
-    @param thresholds Slownik progow i statystyk tla ze step_histogram_thresholds().
-    @param params Slownik parametrow potoku.
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik z kluczami "shadow_mask", "alpha", "strong_mask", "weak_mask",
-                    "object_protect",
-            - stage_img: wizualizacja mapy alpha w palecie COLORMAP_MAGMA (BGR uint8),
-            - timings: slownik logow czasowych z wpisem "maska_cienia+morfologia".
-    """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
@@ -623,21 +487,7 @@ def step_shadow_mask(V_ms, C_ms, maska_obiektow, thresholds, params, timings=Non
 
 
 def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
-    """!
-    @brief Etap 6: Korekcja jasnosci cienia i neutralizacja zafarbu barwnego.
-    @details Oblicza iloraz jasnosci docelowej tla do jasnosci piksela na oryginalnym obrazie,
-    moduluje wzmocnienie mapa alpha i czesciowo miesza wynik z neutralnym kolorem papieru bg_bgr.
 
-    @param img_bgr Oryginalny obraz wejsciowy (H, W, 3) uint8 w formacie BGR.
-    @param alpha Miekka mapa wag cienia z zakresu [0, 1] (H, W) float32 ze step_shadow_mask().
-    @param thresholds Slownik statystyk tla (wymagane: v_bg, bg_bgr).
-    @param params Slownik parametrow (wymagane: MAX_GAIN, CHROMA_STRENGTH).
-    @param timings Opcjonalny slownik logow czasowych do zaktualizowania.
-    @return Krotka (data, stage_img, timings):
-            - data: slownik z kluczami "res_bgr", "gain_map", "diff_x10",
-            - stage_img: koncowy obraz po usunieciu cienia (H, W, 3) uint8 w formacie BGR,
-            - timings: slownik logow czasowych z wpisem "ratio".
-    """
     timings = {} if timings is None else dict(timings)
 
     t0 = time.perf_counter()
@@ -674,14 +524,6 @@ def step_remove_shadow(img_bgr, alpha, thresholds, params, timings=None):
 
 
 def format_diagnostics(timings, thresholds, backend=""):
-    """!
-    @brief Formatuje czytelny raport logow czasowych oraz wyznaczonych progow adaptacyjnych.
-
-    @param timings Slownik czasow wykonania poszczegolnych etapow (w sekundach).
-    @param thresholds Slownik statystyk tla i progow ze step_histogram_thresholds().
-    @param backend Opcjonalna nazwa wykorzystanego urzadzenia/backendu Mean Shift.
-    @return Sformatowany ciag tekstowy gotowy do wypisania w konsoli, notebooku lub GUI.
-    """
     lines = []
     if backend:
         lines.append(f"Backend Mean Shift          : {backend}")
@@ -704,24 +546,6 @@ def format_diagnostics(timings, thresholds, backend=""):
 
 
 def run_pipeline(img_bgr, params=None, cl_state=None, use_opencl=True, kernel_path="meanShift.cl"):
-    """!
-    @brief Uruchamia kompletny 6-etapowy potok usuwania cienia i zwraca wszystkie wyniki posrednie.
-    @details Wywoluje po kolei wszystkie funkcje etapowe, gromadzac obrazy wynikowe po kazdym
-    kroku, dane posrednie oraz laczne logi czasowe.
-
-    @param img_bgr Obraz wejsciowy (H, W, 3) uint8 w formacie BGR.
-    @param params Slownik parametrow (jesli None, uzywany jest preset "bezpieczny").
-    @param cl_state Opcjonalny stan OpenCL z init_opencl_meanshift() (unika rekompilacji miedzy zdjeciami).
-    @param use_opencl Jesli True, uzywa OpenCL dla Mean Shifta z fallbackiem na CPU.
-    @param kernel_path Sciezka do pliku meanShift.cl.
-    @return Slownik wynikowy z kluczami:
-            - "result_bgr": koncowy obraz po usunieciu cienia (BGR uint8),
-            - "stage_images": slownik obrazow podgladowych BGR po kazdym z 6 etapow,
-            - "stages": slownik surowych wynikow z kazdego etapu,
-            - "timings": slownik czasow wykonania poszczegolnych etapow i "RAZEM",
-            - "backend": informacja o uzytym backendzie Mean Shift,
-            - "diagnostics": gotowy raport tekstowy z czasami i progami.
-    """
     active_params = get_params("bezpieczny") if params is None else params
     timings = {}
     t_total_start = time.perf_counter()
