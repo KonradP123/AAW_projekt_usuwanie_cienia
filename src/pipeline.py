@@ -146,28 +146,18 @@ def init_opencl_meanshift(kernel_path=KERNEL_PATH, prefer_gpu=True):
     with open(kernel_path, "r", encoding="utf-8") as f:
         kernel_src = f.read()
 
-    platforms = cl.get_platforms()
     device = None
-    order = (
-        [cl.device_type.GPU, cl.device_type.CPU]
-        if prefer_gpu
-        else [cl.device_type.CPU, cl.device_type.GPU]
-    )
-
-    for dev_type in order:
-        for platform in platforms:
-            try:
-                devices = platform.get_devices(device_type=dev_type)
-            except cl.LogicError:
-                devices = []
-            if devices:
-                device = devices[0]
-                break
-        if device is not None:
+    for platform in cl.get_platforms():
+        try:
+            devices = platform.get_devices(device_type=cl.device_type.GPU)
+        except cl.LogicError:
+            devices = []
+        if devices:
+            device = devices[0]
             break
 
     if device is None:
-        raise RuntimeError("Nie znaleziono zadnego urzadzenia obslugujacego OpenCL.")
+        raise RuntimeError("Nie znaleziono zadnego GPU obslugujacego OpenCL.")
 
     ctx = cl.Context([device])
     queue = cl.CommandQueue(ctx)
