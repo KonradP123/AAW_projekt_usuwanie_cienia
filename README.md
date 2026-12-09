@@ -7,7 +7,6 @@ Aplikacja usuwa cienie ze skanów na jednolitym tle z wykorzystaniem akceleracji
 - `src/` – finalny kod źródłowy.
 - `kernels/` – kernele OpenCL.
 - `prototypes/` –  wersje prototypowe CPU:
-- `references/` – oryginalne kernele referencyjne (OpenCV/OpenCL) użyte jako punkt odniesienia.
 - `bin/` – pliki wynikowe (`EXE`, `DLL`).
 - `data/input/` – zbiór obrazów wejściowych.
 - `data/output/` –  wyniki przetwarzania oraz pomiary czasów.
